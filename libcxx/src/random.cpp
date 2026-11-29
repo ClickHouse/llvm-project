@@ -73,8 +73,14 @@ unsigned random_device::operator()() { return arc4random(); }
 // `random_device` is unchanged. Other tokens are still opened as files.
 // glibc declares getentropy only since 2.25 (the powerpc64le sysroot has 2.19), so older
 // glibc keeps opening /dev/urandom.
-#  if defined(__linux__) && (!defined(__GLIBC__) || __GLIBC_PREREQ(2, 25))
-#    define _LIBCPP_RANDOM_DEVICE_LINUX_GETENTROPY
+// `__GLIBC_PREREQ` is only defined by glibc, and an undefined function-like macro is an error
+// in `#if` even behind `||`, so it is checked in a nested `#elif`.
+#  if defined(__linux__)
+#    if !defined(__GLIBC__)
+#      define _LIBCPP_RANDOM_DEVICE_LINUX_GETENTROPY
+#    elif __GLIBC_PREREQ(2, 25)
+#      define _LIBCPP_RANDOM_DEVICE_LINUX_GETENTROPY
+#    endif
 #  endif
 
 random_device::random_device(const string& __token) {
