@@ -179,4 +179,8 @@ ASM_SIZE(__xray_TypedEvent)
 NO_EXEC_STACK_DIRECTIVE
 
 // The BTI property, without which the linker disables BTI for the whole executable.
-GNU_PROPERTY_BTI_PAC_GCS
+// Not GCS: the trampolines return past the sled data (`add x30, x30, #12`), to an address
+// that differs from the one the calling `blr` pushed to the guarded control stack.
+#if (BTI_FLAG | PAC_FLAG) != 0
+GNU_PROPERTY(GNU_PROPERTY_AARCH64_FEATURE_1_AND, BTI_FLAG | PAC_FLAG)
+#endif
