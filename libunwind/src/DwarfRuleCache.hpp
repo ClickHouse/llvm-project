@@ -37,6 +37,9 @@ namespace libunwind {
 /// Lookups and inserts take no lock and do not allocate, so they are safe in
 /// signal handlers. Every slot is a seqlock: a lookup that races with a write
 /// misses, and an insert into a slot that is being written is dropped.
+///
+/// The table is 2-way set associative. Which keys share a set depends on where
+/// ASLR loads the code, so two frames of one stack can land in the same set.
 template <typename A> class DwarfRuleCache {
 public:
   typedef typename A::pint_t pint_t;
@@ -177,7 +180,65 @@ public:
   enum Part { kInfoPart, kStepPart };
 
   static bool find(pint_t key, Rule &rule, Part part) {
-    Slot &slot = slotFor(key);
+    Slot *set = setFor(setIndex(key));
+    return findInSlot(set[0], key, rule, part) ||
+           findInSlot(set[1], key, rule, part);
+  }
+
+  static void add(pint_t key, const Rule &rule) {
+    const size_t index = setIndex(key);
+    Slot *set = setFor(index);
+    // An empty way or the one holding this key, else the ways in turn.
+    size_t way = 0;
+    if (!isFreeFor(set[0], key)) {
+      if (isFreeFor(set[1], key)) {
+        way = 1;
+      } else {
+        way = __atomic_load_n(&_nextVictim[index], __ATOMIC_RELAXED) & 1;
+        __atomic_store_n(&_nextVictim[index], (uint8_t)(way ^ 1),
+                         __ATOMIC_RELAXED);
+      }
+    }
+    addToSlot(set[way], key, rule);
+  }
+
+private:
+  struct Entry {
+    pint_t key;
+    Rule rule;
+  };
+
+  static constexpr size_t kWords = (sizeof(Entry) + 7) / 8;
+  static constexpr size_t kRuleOffset = offsetof(Entry, rule);
+  static constexpr size_t kRuleFirstWord = kRuleOffset / 8;
+  static constexpr size_t kStepFirstWord =
+      (kRuleOffset + offsetof(Rule, cfaRegister)) / 8;
+  static_assert(kRuleOffset % 8 == 0 &&
+                    (kRuleOffset + offsetof(Rule, cfaRegister)) % 8 == 0,
+                "a partial lookup copies whole words");
+  static constexpr unsigned kSetsLog2 = 11;
+
+  /// `seq` is odd while the slot is being written and zero while it is empty.
+  struct Slot {
+    uint64_t seq;
+    uint64_t words[kWords];
+  };
+
+  static size_t setIndex(pint_t key) {
+    // Fibonacci hashing: 2^64 / golden ratio (Knuth, TAOCP vol. 3, 6.4) spreads
+    // clustered return addresses over the sets; the top bits index the table.
+    return (size_t)(((uint64_t)key * 0x9E3779B97F4A7C15ULL) >>
+                    (64 - kSetsLog2));
+  }
+
+  static Slot *setFor(size_t index) { return &_slots[index * 2]; }
+
+  static bool isFreeFor(const Slot &slot, pint_t key) {
+    return __atomic_load_n(&slot.seq, __ATOMIC_RELAXED) == 0 ||
+           __atomic_load_n(&slot.words[0], __ATOMIC_RELAXED) == (uint64_t)key;
+  }
+
+  static bool findInSlot(Slot &slot, pint_t key, Rule &rule, Part part) {
     uint64_t seq = __atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE);
     if (seq == 0 || (seq & 1))
       return false;
@@ -199,8 +260,7 @@ public:
     return true;
   }
 
-  static void add(pint_t key, const Rule &rule) {
-    Slot &slot = slotFor(key);
+  static void addToSlot(Slot &slot, pint_t key, const Rule &rule) {
     uint64_t seq = __atomic_load_n(&slot.seq, __ATOMIC_RELAXED);
     if ((seq & 1) ||
         !__atomic_compare_exchange_n(&slot.seq, &seq, seq + 1, false,
@@ -215,40 +275,17 @@ public:
     __atomic_store_n(&slot.seq, seq + 2, __ATOMIC_RELEASE);
   }
 
-private:
-  struct Entry {
-    pint_t key;
-    Rule rule;
-  };
-
-  static constexpr size_t kWords = (sizeof(Entry) + 7) / 8;
-  static constexpr size_t kRuleOffset = offsetof(Entry, rule);
-  static constexpr size_t kRuleFirstWord = kRuleOffset / 8;
-  static constexpr size_t kStepFirstWord =
-      (kRuleOffset + offsetof(Rule, cfaRegister)) / 8;
-  static_assert(kRuleOffset % 8 == 0 &&
-                    (kRuleOffset + offsetof(Rule, cfaRegister)) % 8 == 0,
-                "a partial lookup copies whole words");
-  static constexpr unsigned kSlotsLog2 = 12;
-
-  /// `seq` is odd while the slot is being written and zero while it is empty.
-  struct Slot {
-    uint64_t seq;
-    uint64_t words[kWords];
-  };
-
-  static Slot &slotFor(pint_t key) {
-    // Fibonacci hashing: 2^64 / golden ratio (Knuth, TAOCP vol. 3, 6.4) spreads
-    // clustered return addresses over the slots; the top bits index the table.
-    return _slots[((uint64_t)key * 0x9E3779B97F4A7C15ULL) >> (64 - kSlotsLog2)];
-  }
-
-  static Slot _slots[1u << kSlotsLog2];
+  static Slot _slots[2u << kSetsLog2];
+  /// The way of each set that the next insert into the full set replaces.
+  static uint8_t _nextVictim[1u << kSetsLog2];
 };
 
 template <typename A>
 typename DwarfRuleCache<A>::Slot
-    DwarfRuleCache<A>::_slots[1u << DwarfRuleCache<A>::kSlotsLog2];
+    DwarfRuleCache<A>::_slots[2u << DwarfRuleCache<A>::kSetsLog2];
+
+template <typename A>
+uint8_t DwarfRuleCache<A>::_nextVictim[1u << DwarfRuleCache<A>::kSetsLog2];
 
 } // namespace libunwind
 
