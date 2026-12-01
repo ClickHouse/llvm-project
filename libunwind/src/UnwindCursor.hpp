@@ -1437,6 +1437,8 @@ private:
     return DwarfRuleCache<A>::makeKey((pint_t)_registers.getIP(),
                                       _ruleCacheState == kRuleForReturnAddress);
   }
+  __attribute__((noinline)) void
+  addRuleForIP(typename R::link_hardened_reg_arg_t pc);
 #endif
 };
 
@@ -2908,6 +2910,24 @@ int UnwindCursor<A, R>::stepWithTBTable(pint_t pc, tbtable *TBTable,
 }
 #endif // defined(_LIBUNWIND_SUPPORT_TBTAB_UNWIND)
 
+#if defined(_LIBUNWIND_USE_DWARF_RULE_CACHE)
+/// ClickHouse: a step caches the rule of the frame it leaves, but nothing steps
+/// from an IP set with `unw_set_reg`, such as the landing pad a personality
+/// routine installs. `pc` is not adjusted, so this adds the rule a step from it
+/// would. Not inlined: its `PrologInfo` stays off the stack of every lookup.
+template <typename A, typename R>
+void UnwindCursor<A, R>::addRuleForIP(typename R::link_hardened_reg_arg_t pc) {
+  typename CFI_Parser<A>::PrologInfo prolog;
+  typename CFI_Parser<A>::CIE_Info cieInfo;
+  typename DwarfRuleCache<A>::Rule rule;
+  if (DwarfInstructions<A, R>::decodeRule(_addressSpace, pc,
+                                          (pint_t)_info.unwind_info, prolog,
+                                          cieInfo) &&
+      DwarfRuleCache<A>::makeRule(prolog, cieInfo, _info, rule))
+    DwarfRuleCache<A>::add(ruleCacheKey(), rule);
+}
+#endif
+
 template <typename A, typename R>
 void UnwindCursor<A, R>::setInfoBasedOnIPRegister(bool isReturnAddress) {
 #if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) ||                               \
@@ -3022,6 +3042,8 @@ void UnwindCursor<A, R>::setInfoBasedOnIPRegister(bool isReturnAddress) {
         // found info in dwarf, done
 #if defined(_LIBUNWIND_USE_DWARF_RULE_CACHE)
         _ruleCacheState = ruleCacheState;
+        if (!isReturnAddress)
+          addRuleForIP(pc);
 #endif
         return;
       }
