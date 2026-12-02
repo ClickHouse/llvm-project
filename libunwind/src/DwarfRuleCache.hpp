@@ -81,11 +81,10 @@ public:
     // expanded into a `PrologInfo` and applied by `applyRule` instead.
     bool needsApplyRule;
     uint8_t numSaved;
-    struct Saved {
-      uint8_t reg;
-      uint8_t location;
-      int32_t value;
-    } saved[kMaxSaved];
+    // Entry `k < numSaved` of the three arrays is one saved register.
+    uint8_t savedRegNum[kMaxSaved];
+    uint8_t savedLocation[kMaxSaved];
+    int32_t savedValue[kMaxSaved];
   };
 
   /// A return address is looked up one byte back, so the same address maps to
@@ -110,8 +109,10 @@ public:
           saved.location == CFI_Parser<A>::kRegisterInCFADecrypt ||
           saved.value != (int32_t)saved.value || rule.numSaved == kMaxSaved)
         return false;
-      rule.saved[rule.numSaved++] = {(uint8_t)reg, (uint8_t)saved.location,
-                                     (int32_t)saved.value};
+      rule.savedRegNum[rule.numSaved] = (uint8_t)reg;
+      rule.savedLocation[rule.numSaved] = (uint8_t)saved.location;
+      rule.savedValue[rule.numSaved] = (int32_t)saved.value;
+      ++rule.numSaved;
     }
     rule.startIP = (pint_t)info.start_ip;
     rule.endIP = (pint_t)info.end_ip;
@@ -154,10 +155,10 @@ public:
     prolog.ptrAuthDiversifier = rule.ptrAuthDiversifier;
 #endif
     for (uint8_t i = 0; i < rule.numSaved; ++i) {
-      auto &saved = prolog.savedRegisters[rule.saved[i].reg];
+      auto &saved = prolog.savedRegisters[rule.savedRegNum[i]];
       saved.location =
-          (typename CFI_Parser<A>::RegisterSavedWhere)rule.saved[i].location;
-      saved.value = rule.saved[i].value;
+          (typename CFI_Parser<A>::RegisterSavedWhere)rule.savedLocation[i];
+      saved.value = rule.savedValue[i];
     }
     memset(&cieInfo, 0, sizeof(cieInfo));
 #if defined(_LIBUNWIND_TARGET_AARCH64)
