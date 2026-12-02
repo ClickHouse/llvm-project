@@ -186,19 +186,21 @@ public:
   }
 
   static void add(pint_t key, const Rule &rule) {
-    const size_t index = setIndex(key);
-    Slot *set = setFor(index);
-    // An empty way or the one holding this key, else the ways in turn.
-    size_t way = 0;
-    if (!isFreeFor(set[0], key)) {
-      if (isFreeFor(set[1], key)) {
-        way = 1;
-      } else {
-        way = __atomic_load_n(&_nextVictim[index], __ATOMIC_RELAXED) & 1;
-        __atomic_store_n(&_nextVictim[index], (uint8_t)(way ^ 1),
-                         __ATOMIC_RELAXED);
-      }
-    }
+    Slot *set = setFor(setIndex(key));
+    const uint64_t seq0 = __atomic_load_n(&set[0].seq, __ATOMIC_RELAXED);
+    const uint64_t seq1 = __atomic_load_n(&set[1].seq, __ATOMIC_RELAXED);
+    // The rule of a key never changes, so a key is written once.
+    if (holds(set[0], seq0, key) || holds(set[1], seq1, key))
+      return;
+    // An empty way, else the ways in turn: `(seq0 + seq1) / 2` counts the
+    // completed writes to the set.
+    size_t way;
+    if (seq0 == 0)
+      way = 0;
+    else if (seq1 == 0)
+      way = 1;
+    else
+      way = ((seq0 + seq1) >> 1) & 1;
     addToSlot(set[way], key, rule);
   }
 
@@ -233,8 +235,8 @@ private:
 
   static Slot *setFor(size_t index) { return &_slots[index * 2]; }
 
-  static bool isFreeFor(const Slot &slot, pint_t key) {
-    return __atomic_load_n(&slot.seq, __ATOMIC_RELAXED) == 0 ||
+  static bool holds(const Slot &slot, uint64_t seq, pint_t key) {
+    return seq != 0 &&
            __atomic_load_n(&slot.words[0], __ATOMIC_RELAXED) == (uint64_t)key;
   }
 
@@ -276,16 +278,11 @@ private:
   }
 
   static Slot _slots[2u << kSetsLog2];
-  /// The way of each set that the next insert into the full set replaces.
-  static uint8_t _nextVictim[1u << kSetsLog2];
 };
 
 template <typename A>
 typename DwarfRuleCache<A>::Slot
     DwarfRuleCache<A>::_slots[2u << DwarfRuleCache<A>::kSetsLog2];
-
-template <typename A>
-uint8_t DwarfRuleCache<A>::_nextVictim[1u << DwarfRuleCache<A>::kSetsLog2];
 
 } // namespace libunwind
 
