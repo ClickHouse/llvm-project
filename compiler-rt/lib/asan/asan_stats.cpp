@@ -84,12 +84,11 @@ static void GetAccumulatedStats(AsanStats *stats) {
     ThreadRegistryLock l(&asanThreadRegistry());
     asanThreadRegistry()
         .RunCallbackForEachThreadLocked(MergeThreadStats, stats);
-  }
-  stats->MergeFrom(&unknown_thread_stats);
-  {
+    // Under the registry lock: OnFinished moves a thread's stats here.
     Lock lock(&dead_threads_stats_lock);
     stats->MergeFrom(&dead_threads_stats);
   }
+  stats->MergeFrom(&unknown_thread_stats);
   // This is not very accurate: we may miss allocation peaks that happen
   // between two updates of accumulated_stats_. For more accurate bookkeeping
   // the maximum should be updated on every malloc(), which is unacceptable.
