@@ -253,18 +253,18 @@ int DwarfInstructions<A, R>::applyCachedRule(A &addressSpace, const Rule &rule,
   R newRegisters = registers;
   newRegisters.setSP(cfa);
 
-  // Same order and cases as the loop in `applyRule`: `rule.saved` is sorted
-  // by register and holds exactly the registers that are not unused.
+  // Same order and cases as the loop in `applyRule`: `rule.savedRegNum` is
+  // sorted and holds every register that is not unused.
   typename R::reg_t returnAddress = 0;
   bool returnAddressSaved = false;
   constexpr int lastReg = R::lastDwarfRegNum();
   for (uint8_t k = 0; k < rule.numSaved; ++k) {
-    const int i = rule.saved[k].reg;
+    const int i = rule.savedRegNum[k];
     RegisterLocation savedReg;
     savedReg.location =
-        (typename CFI_Parser<A>::RegisterSavedWhere)rule.saved[k].location;
+        (typename CFI_Parser<A>::RegisterSavedWhere)rule.savedLocation[k];
     savedReg.initialStateSaved = false;
-    savedReg.value = rule.saved[k].value;
+    savedReg.value = rule.savedValue[k];
     if (i > lastReg || savedReg.location == CFI_Parser<A>::kRegisterUnused)
       continue;
     if (registers.validFloatRegister(i)) {
