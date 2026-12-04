@@ -2,8 +2,10 @@
 // RUN: %clangxx_asan -O2 %s -pthread -o %t && %run %t
 // REQUIRES: stable-runtime
 
-// A thread that frees memory allocated by another thread must stay counted in
-// __sanitizer_get_current_allocated_bytes() while it exits.
+// While a thread exits, __sanitizer_get_current_allocated_bytes() must count
+// its statistics exactly once: dropping a thread that freed another thread's
+// memory over-reads, and so does counting twice a thread that allocated memory
+// another thread frees later.
 
 #include <assert.h>
 #include <atomic>
@@ -42,6 +44,8 @@ void *free_blocks(void *arg) {
   return 0;
 }
 
+void *allocate_block(void *arg) { return malloc(kNumBlocks * kBlockSize); }
+
 int main() {
   size_t used_mem = __sanitizer_get_current_allocated_bytes();
   printf("Before: %zu\n", used_mem);
@@ -59,7 +63,19 @@ int main() {
     }
     assert(0 == pthread_join(freer, 0));
     if (max_seen.load() > limit) {
-      printf("After iteration %d: %zu\n", iter, max_seen.load());
+      printf("After freeing iteration %d: %zu\n", iter, max_seen.load());
+      return 1;
+    }
+  }
+  const size_t alloc_limit = limit + kNumBlocks * kBlockSize;
+  for (int iter = 0; iter < kNumIterations; iter++) {
+    pthread_t allocator;
+    void *ptr;
+    assert(0 == pthread_create(&allocator, 0, allocate_block, 0));
+    assert(0 == pthread_join(allocator, &ptr));
+    free(ptr);
+    if (max_seen.load() > alloc_limit) {
+      printf("After allocating iteration %d: %zu\n", iter, max_seen.load());
       return 1;
     }
   }
