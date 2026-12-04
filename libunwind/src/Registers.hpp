@@ -1844,7 +1844,16 @@ extern "C" void __libunwind_Registers_arm64_jumpto(Registers_arm64 *,
 
 #if defined(_LIBUNWIND_USE_GCS)
 extern "C" void *__libunwind_shstk_get_jump_target() {
+  // __unw_phase2_resume enters this target with `br` through a register other
+  // than x16 or x17, which only a `bti j` or `bti jc` landing pad accepts.
+  // With -fsanitize=cfi-icall, the address of the function is its CFI jump
+  // table entry, which starts with `bti c`.
+#if __has_builtin(__builtin_function_start)
+  return reinterpret_cast<void *>(
+      __builtin_function_start(__libunwind_Registers_arm64_jumpto));
+#else
   return reinterpret_cast<void *>(&__libunwind_Registers_arm64_jumpto);
+#endif
 }
 #endif
 
