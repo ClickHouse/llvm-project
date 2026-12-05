@@ -34,6 +34,9 @@ void AsanThreadContext::OnCreated(void *arg) {
 }
 
 void AsanThreadContext::OnFinished() {
+  // Under the registry lock, so GetAccumulatedStats counts these stats once.
+  if (thread)
+    FlushToDeadThreadStats(&thread->stats());
   // Drop the link to the AsanThread object.
   thread = nullptr;
 }
