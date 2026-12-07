@@ -862,6 +862,11 @@ void MemoryDependenceResults::getNonLocalPointerDependency(
   {
     // Check if there is cached Def with invariant.group.
     auto NonLocalDefIt = NonLocalDefsCache.find(QueryInst);
+    if (NonLocalDefIt == NonLocalDefsCache.end()) {
+      auto *LI = dyn_cast<LoadInst>(QueryInst);
+      if (LI && getInvariantGroupPointerDependency(LI, FromBB).isNonLocal())
+        NonLocalDefIt = NonLocalDefsCache.find(QueryInst);
+    }
     if (NonLocalDefIt != NonLocalDefsCache.end()) {
       Result.push_back(NonLocalDefIt->second);
       ReverseNonLocalDefsCache[NonLocalDefIt->second.getResult().getInst()]
@@ -968,8 +973,8 @@ MemDepResult MemoryDependenceResults::getNonLocalInfoForBlock(
   }
 
   // Scan the block for the dependency.
-  MemDepResult Dep = getPointerDependencyFrom(Loc, isLoad, ScanPos, BB,
-                                              QueryInst, nullptr, BatchAA);
+  MemDepResult Dep = getSimplePointerDependencyFrom(
+      Loc, isLoad, ScanPos, BB, QueryInst, nullptr, BatchAA);
 
   // Don't cache results for invariant load.
   if (isInvariantLoad)
