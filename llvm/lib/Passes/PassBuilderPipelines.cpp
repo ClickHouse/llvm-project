@@ -336,6 +336,20 @@ extern cl::opt<bool> PGOInstrumentColdFunctionOnly;
 extern cl::opt<bool> EnableMemProfContextDisambiguation;
 } // namespace llvm
 
+// ClickHouse: with LLVM_DISABLE_OPTIONAL_PASSES, the default pipelines leave
+// out the passes that do nothing unless they are asked for: the passes that
+// produce or use a profile (instrumented PGO, sample PGO, MemProf, contextual
+// profiles, CHR), the passes enabled by options that are off by default
+// (including the Attributor), and the passes for OpenMP and coroutines, which
+// return immediately on code without them. An embedded JIT never asks for
+// them, but the references from this file keep all of them in the binary.
+// Their options are still accepted and have no effect.
+#ifdef LLVM_DISABLE_OPTIONAL_PASSES
+static constexpr bool OptionalPasses = false;
+#else
+static constexpr bool OptionalPasses = true;
+#endif
+
 PipelineTuningOptions::PipelineTuningOptions() {
   LoopInterleaving = true;
   LoopVectorization = true;
@@ -553,7 +567,7 @@ PassBuilder::buildO1FunctionSimplificationPipeline(OptimizationLevel Level,
   LPM1.addPass(LICMPass(PTO.LicmMssaOptCap, PTO.LicmMssaNoAccForPromotionCap,
                         /*AllowSpeculation=*/true));
   LPM1.addPass(SimpleLoopUnswitchPass());
-  if (EnableLoopFlatten)
+  if (OptionalPasses && EnableLoopFlatten)
     LPM1.addPass(LoopFlattenPass());
 
   LPM2.addPass(LoopIdiomRecognizePass());
@@ -607,7 +621,8 @@ PassBuilder::buildO1FunctionSimplificationPipeline(OptimizationLevel Level,
   FPM.addPass(InstCombinePass());
   invokePeepholeEPCallbacks(FPM, Level);
 
-  FPM.addPass(CoroElidePass());
+  if (OptionalPasses)
+    FPM.addPass(CoroElidePass());
 
   invokeScalarOptimizerLateEPCallbacks(FPM, Level);
 
@@ -644,15 +659,15 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
 
   // Catch trivial redundancies
   FPM.addPass(EarlyCSEPass(true /* Enable mem-ssa. */));
-  if (EnableKnowledgeRetention)
+  if (OptionalPasses && EnableKnowledgeRetention)
     FPM.addPass(AssumeSimplifyPass());
 
   // Hoisting of scalars and load expressions.
-  if (EnableGVNHoist)
+  if (OptionalPasses && EnableGVNHoist)
     FPM.addPass(GVNHoistPass());
 
   // Global value numbering based sinking.
-  if (EnableGVNSink) {
+  if (OptionalPasses && EnableGVNSink) {
     FPM.addPass(GVNSinkPass());
     FPM.addPass(
         SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
@@ -679,7 +694,7 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
 
   // For PGO use pipeline, try to optimize memory intrinsics such as memcpy
   // using the size value profile. Don't perform this when optimizing for size.
-  if (PGOOpt && PGOOpt->Action == PGOOptions::IRUse)
+  if (OptionalPasses && PGOOpt && PGOOpt->Action == PGOOptions::IRUse)
     FPM.addPass(PGOMemOPSizeOpt());
 
   FPM.addPass(TailCallElimPass(/*UpdateFunctionEntryCount=*/
@@ -728,7 +743,7 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
                         /*AllowSpeculation=*/true));
   LPM1.addPass(
       SimpleLoopUnswitchPass(/* NonTrivial */ Level == OptimizationLevel::O3));
-  if (EnableLoopFlatten)
+  if (OptionalPasses && EnableLoopFlatten)
     LPM1.addPass(LoopFlattenPass());
 
   LPM2.addPass(LoopIdiomRecognizePass());
@@ -778,7 +793,7 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
 
   // Eliminate redundancies.
   FPM.addPass(MergedLoadStoreMotionPass());
-  if (RunNewGVN)
+  if (OptionalPasses && RunNewGVN)
     FPM.addPass(NewGVNPass());
   else
     FPM.addPass(GVNPass());
@@ -822,7 +837,8 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
                /*AllowSpeculation=*/true),
       /*UseMemorySSA=*/true));
 
-  FPM.addPass(CoroElidePass());
+  if (OptionalPasses)
+    FPM.addPass(CoroElidePass());
 
   invokeScalarOptimizerLateEPCallbacks(FPM, Level);
 
@@ -1016,9 +1032,9 @@ PassBuilder::buildInlinerPipeline(OptimizationLevel Level,
   // valuable as the inliner doesn't currently care whether it is inlining an
   // invoke or a call.
 
-  if (AttributorRun & AttributorRunOption::CGSCC)
+  if (OptionalPasses && (AttributorRun & AttributorRunOption::CGSCC))
     MainCGPipeline.addPass(AttributorCGSCCPass());
-  else if (AttributorRun & AttributorRunOption::CGSCC_LIGHT)
+  else if (OptionalPasses && (AttributorRun & AttributorRunOption::CGSCC_LIGHT))
     MainCGPipeline.addPass(AttributorLightCGSCCPass());
 
   // Deduce function attributes. We do another run of this after the function
@@ -1034,7 +1050,8 @@ PassBuilder::buildInlinerPipeline(OptimizationLevel Level,
 
   // Try to perform OpenMP specific optimizations. This is a (quick!) no-op if
   // there are no OpenMP runtime calls present in the module.
-  if (Level == OptimizationLevel::O2 || Level == OptimizationLevel::O3)
+  if (OptionalPasses &&
+      (Level == OptimizationLevel::O2 || Level == OptimizationLevel::O3))
     MainCGPipeline.addPass(OpenMPOptCGSCCPass(Phase));
 
   invokeCGSCCOptimizerLateEPCallbacks(MainCGPipeline, Level);
@@ -1055,7 +1072,7 @@ PassBuilder::buildInlinerPipeline(OptimizationLevel Level,
   MainCGPipeline.addPass(createCGSCCToFunctionPassAdaptor(
       RequireAnalysisPass<ShouldNotRunFunctionPassesAnalysis, Function>()));
 
-  if (!isThinLTOPreLink(Phase)) {
+  if (OptionalPasses && !isThinLTOPreLink(Phase)) {
     MainCGPipeline.addPass(CoroSplitPass(Level != OptimizationLevel::O0));
     MainCGPipeline.addPass(CoroAnnotationElidePass());
   }
@@ -1095,7 +1112,8 @@ PassBuilder::buildModuleInlinerPipeline(OptimizationLevel Level,
   IP.EnableDeferral = false;
 
   MPM.addPass(ModuleInlinerPass(IP, UseInlineAdvisor, Phase));
-  if (!UseCtxProfile.empty() && Phase == ThinOrFullLTOPhase::ThinLTOPostLink) {
+  if (OptionalPasses && !UseCtxProfile.empty() &&
+      Phase == ThinOrFullLTOPhase::ThinLTOPostLink) {
     MPM.addPass(GlobalOptPass());
     MPM.addPass(GlobalDCEPass());
     MPM.addPass(AssignGUIDPass());
@@ -1106,7 +1124,7 @@ PassBuilder::buildModuleInlinerPipeline(OptimizationLevel Level,
       buildFunctionSimplificationPipeline(Level, Phase),
       PTO.EagerlyInvalidateAnalyses));
 
-  if (!isThinLTOPreLink(Phase)) {
+  if (OptionalPasses && !isThinLTOPreLink(Phase)) {
     MPM.addPass(createModuleToPostOrderCGSCCPassAdaptor(
         CoroSplitPass(Level != OptimizationLevel::O0)));
     MPM.addPass(
@@ -1129,10 +1147,12 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
 
   // Place pseudo probe instrumentation as the first pass of the pipeline to
   // minimize the impact of optimization changes.
-  if (PGOOpt && PGOOpt->PseudoProbeForProfiling && !isThinLTOPostLink(Phase))
+  if (OptionalPasses && PGOOpt && PGOOpt->PseudoProbeForProfiling &&
+      !isThinLTOPostLink(Phase))
     MPM.addPass(SampleProfileProbePass(TM));
 
-  bool HasSampleProfile = PGOOpt && (PGOOpt->Action == PGOOptions::SampleUse);
+  bool HasSampleProfile =
+      OptionalPasses && PGOOpt && (PGOOpt->Action == PGOOptions::SampleUse);
 
   // In ThinLTO mode, when flattened profile is used, all the available
   // profile information will be annotated in PreLink phase so there is
@@ -1154,7 +1174,7 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
   // command line. E.g. for flattened profiles where we will not be reloading
   // the sample profile in the ThinLTO backend, we ideally shouldn't have to
   // provide the sample profile file.
-  if (isThinLTOPostLink(Phase) && !LoadSampleProfile)
+  if (OptionalPasses && isThinLTOPostLink(Phase) && !LoadSampleProfile)
     MPM.addPass(PGOIndirectCallPromotion(true /* InLTO */, HasSampleProfile));
 
   // Create an early function pass manager to cleanup the output of the
@@ -1164,7 +1184,8 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
     // Do basic inference of function attributes from known properties of system
     // libraries and other oracles.
     MPM.addPass(InferFunctionAttrsPass());
-    MPM.addPass(CoroEarlyPass());
+    if (OptionalPasses)
+      MPM.addPass(CoroEarlyPass());
 
     FunctionPassManager EarlyFPM;
     EarlyFPM.addPass(EntryExitInstrumenterPass(/*PostInlining=*/false));
@@ -1181,7 +1202,7 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
         std::move(EarlyFPM), PTO.EagerlyInvalidateAnalyses));
   }
 
-  if (LoadSampleProfile) {
+  if (OptionalPasses && LoadSampleProfile) {
     // Annotate sample profile right after early FPM to ensure freshness of
     // the debug info.
     MPM.addPass(SampleProfileLoaderPass(
@@ -1202,11 +1223,12 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
 
   // Try to perform OpenMP specific optimizations on the module. This is a
   // (quick!) no-op if there are no OpenMP runtime calls present in the module.
-  MPM.addPass(OpenMPOptPass(Phase));
+  if (OptionalPasses)
+    MPM.addPass(OpenMPOptPass(Phase));
 
-  if (AttributorRun & AttributorRunOption::MODULE)
+  if (OptionalPasses && (AttributorRun & AttributorRunOption::MODULE))
     MPM.addPass(AttributorPass());
-  else if (AttributorRun & AttributorRunOption::MODULE_LIGHT)
+  else if (OptionalPasses && (AttributorRun & AttributorRunOption::MODULE_LIGHT))
     MPM.addPass(AttributorLightPass());
 
   // Lower type metadata and the type.test intrinsic in the ThinLTO
@@ -1243,6 +1265,7 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
   MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM),
                                                 PTO.EagerlyInvalidateAnalyses));
 
+#ifndef LLVM_DISABLE_OPTIONAL_PASSES
   // We already asserted this happens in non-FullLTOPostLink earlier.
   const bool IsPreLink = !isThinLTOPostLink(Phase);
   // Enable contextual profiling instrumentation.
@@ -1319,10 +1342,11 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
   if (PGOOpt && (PGOOpt->Action == PGOOptions::IRUse ||
                  PGOOpt->Action == PGOOptions::SampleUse))
     MPM.addPass(PGOForceFunctionAttrsPass(PGOOpt->ColdOptType));
+#endif
 
   MPM.addPass(AlwaysInlinerPass(/*InsertLifetimeIntrinsics=*/true));
 
-  if (EnableModuleInliner)
+  if (OptionalPasses && EnableModuleInliner)
     MPM.addPass(buildModuleInlinerPipeline(Level, Phase));
   else
     MPM.addPass(buildInlinerPipeline(Level, Phase));
@@ -1334,7 +1358,7 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
   if (isThinLTOPostLink(Phase))
     MPM.addPass(SimplifyTypeTestsPass());
 
-  if (!isThinLTOPreLink(Phase))
+  if (OptionalPasses && !isThinLTOPreLink(Phase))
     MPM.addPass(CoroCleanupPass());
 
   // Optimize globals now that functions are fully simplified.
@@ -1366,7 +1390,7 @@ void PassBuilder::addVectorPasses(OptimizationLevel Level,
     // combiner for cleanup here so that the unrolling and LICM can be pipelined
     // across the loop nests.
     // We do UnrollAndJam in a separate LPM to ensure it happens before unroll
-    if (EnableUnrollAndJam && PTO.LoopUnrolling)
+    if (OptionalPasses && EnableUnrollAndJam && PTO.LoopUnrolling)
       FPM.addPass(createFunctionToLoopPassAdaptor(
           LoopUnrollAndJamPass(static_cast<int>(Level))));
     FPM.addPass(LoopUnrollPass(LoopUnrollOptions(
@@ -1466,7 +1490,7 @@ void PassBuilder::addVectorPasses(OptimizationLevel Level,
     // combiner for cleanup here so that the unrolling and LICM can be pipelined
     // across the loop nests.
     // We do UnrollAndJam in a separate LPM to ensure it happens before unroll
-    if (EnableUnrollAndJam && PTO.LoopUnrolling) {
+    if (OptionalPasses && EnableUnrollAndJam && PTO.LoopUnrolling) {
       FPM.addPass(createFunctionToLoopPassAdaptor(
           LoopUnrollAndJamPass(static_cast<int>(Level))));
     }
@@ -1518,7 +1542,7 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
 
   // Run partial inlining pass to partially inline functions that have
   // large bodies.
-  if (RunPartialInlining)
+  if (OptionalPasses && RunPartialInlining)
     MPM.addPass(PartialInlinerPass());
 
   // Remove avail extern fns and globals definitions since we aren't compiling
@@ -1542,7 +1566,7 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
   // sensitive PGO pass. We don't want to do this in LTOPreLink phrase as
   // cross-module inline has not been done yet. The context sensitive
   // instrumentation is after all the inlines are done.
-  if (!isLTOPreLink(LTOPhase) && PGOOpt) {
+  if (OptionalPasses && !isLTOPreLink(LTOPhase) && PGOOpt) {
     if (PGOOpt->CSAction == PGOOptions::CSIRInstr)
       addPGOInstrPasses(MPM, Level, /*RunProfileGen=*/true,
                         /*IsCS=*/true, PGOOpt->AtomicCounterUpdate,
@@ -1578,7 +1602,7 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
   // early versioning may prevent further inlining due to increase of code
   // size. Other optimizations which runs later might get benefit of no-alias
   // assumption in clone loop.
-  if (UseLoopVersioningLICM) {
+  if (OptionalPasses && UseLoopVersioningLICM) {
     OptimizePM.addPass(
         createFunctionToLoopPassAdaptor(LoopVersioningLICMPass()));
     // LoopVersioningLICM pass might increase new LICM opportunities.
@@ -1591,14 +1615,14 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
   OptimizePM.addPass(Float2IntPass());
   OptimizePM.addPass(LowerConstantIntrinsicsPass());
 
-  if (EnableMatrix) {
+  if (OptionalPasses && EnableMatrix) {
     OptimizePM.addPass(LowerMatrixIntrinsicsPass());
     OptimizePM.addPass(EarlyCSEPass());
   }
 
   // CHR pass should only be applied with the profile information.
   // The check is to check the profile summary information in CHR.
-  if (EnableCHR && Level == OptimizationLevel::O3)
+  if (OptionalPasses && EnableCHR && Level == OptimizationLevel::O3)
     OptimizePM.addPass(ControlHeightReductionPass());
 
   // FIXME: We need to run some loop optimizations to re-rotate loops after
@@ -1630,7 +1654,7 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
 
   // FIXME: This may not be the right place in the pipeline.
   // We need to have the data to support the right place.
-  if (PTO.LoopFusion)
+  if (OptionalPasses && PTO.LoopFusion)
     OptimizePM.addPass(LoopFusePass());
 
   // Distribute loops to allow partial vectorization.  I.e. isolate dependences
@@ -1692,20 +1716,20 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
   invokeOptimizerLastEPCallbacks(MPM, Level, LTOPhase);
 
   // Run the Instrumentor pass late.
-  if (EnableInstrumentor)
+  if (OptionalPasses && EnableInstrumentor)
     MPM.addPass(InstrumentorPass(FS));
 
   // Split out cold code. Splitting is done late to avoid hiding context from
   // other optimizations and inadvertently regressing performance. The tradeoff
   // is that this has a higher code size cost than splitting early.
-  if (EnableHotColdSplit && !isLTOPreLink(LTOPhase))
+  if (OptionalPasses && EnableHotColdSplit && !isLTOPreLink(LTOPhase))
     MPM.addPass(HotColdSplittingPass());
 
   // Search the code for similar regions of code. If enough similar regions can
   // be found where extracting the regions into their own function will decrease
   // the size of the program, we extract the regions, a deduplicate the
   // structurally similar regions.
-  if (EnableIROutliner)
+  if (OptionalPasses && EnableIROutliner)
     MPM.addPass(IROutlinerPass());
 
   // Now we need to do some global optimization transforms.
@@ -1717,7 +1741,7 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
 
   // Merge functions if requested. It has a better chance to merge functions
   // after ConstantMerge folded jump tables.
-  if (PTO.MergeFunctions)
+  if (OptionalPasses && PTO.MergeFunctions)
     MPM.addPass(MergeFunctionsPass());
 
   if (PTO.CallGraphProfile && !isLTOPreLink(LTOPhase))
@@ -1729,7 +1753,8 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
 
   // Add devirtualization pass only when LTO is not enabled, as otherwise
   // the pass is already enabled in the LTO pipeline.
-  if (PTO.DevirtualizeSpeculatively && LTOPhase == ThinOrFullLTOPhase::None) {
+  if (OptionalPasses && PTO.DevirtualizeSpeculatively &&
+      LTOPhase == ThinOrFullLTOPhase::None) {
     // TODO: explore a better pipeline configuration that can improve
     // compilation time overhead.
     // FIXME: move this earlier (lots of pass ordering tests will need fixing)
@@ -1790,7 +1815,7 @@ PassBuilder::buildPerModuleDefaultPipeline(OptimizationLevel Level,
   if (TriggerCrash)
     MPM.addPass(createModuleToFunctionPassAdaptor(TriggerCrashFunctionPass()));
 
-  if (PGOOpt && PGOOpt->DebugInfoForProfiling)
+  if (OptionalPasses && PGOOpt && PGOOpt->DebugInfoForProfiling)
     MPM.addPass(createModuleToFunctionPassAdaptor(AddDiscriminatorsPass()));
 
   // Apply module pipeline start EP callback.
@@ -1802,7 +1827,7 @@ PassBuilder::buildPerModuleDefaultPipeline(OptimizationLevel Level,
   // Now add the optimization pipeline.
   MPM.addPass(buildModuleOptimizationPipeline(Level, Phase));
 
-  if (PGOOpt && PGOOpt->PseudoProbeForProfiling &&
+  if (OptionalPasses && PGOOpt && PGOOpt->PseudoProbeForProfiling &&
       PGOOpt->Action == PGOOptions::SampleUse)
     MPM.addPass(PseudoProbeUpdatePass());
 
@@ -1892,7 +1917,7 @@ PassBuilder::buildThinLTOPreLinkDefaultPipeline(OptimizationLevel Level) {
   // Force any function attributes we want the rest of the pipeline to observe.
   MPM.addPass(ForceFunctionAttrsPass());
 
-  if (PGOOpt && PGOOpt->DebugInfoForProfiling)
+  if (OptionalPasses && PGOOpt && PGOOpt->DebugInfoForProfiling)
     MPM.addPass(createModuleToFunctionPassAdaptor(AddDiscriminatorsPass()));
 
   // Apply module pipeline start EP callback.
@@ -1918,10 +1943,10 @@ PassBuilder::buildThinLTOPreLinkDefaultPipeline(OptimizationLevel Level) {
   // phase that will run after the thin link, running this here ends up with
   // less information than will be available later and it may grow functions in
   // ways that aren't beneficial.
-  if (RunPartialInlining)
+  if (OptionalPasses && RunPartialInlining)
     MPM.addPass(PartialInlinerPass());
 
-  if (PGOOpt && PGOOpt->PseudoProbeForProfiling &&
+  if (OptionalPasses && PGOOpt && PGOOpt->PseudoProbeForProfiling &&
       PGOOpt->Action == PGOOptions::SampleUse)
     MPM.addPass(PseudoProbeUpdatePass());
 
@@ -2289,7 +2314,7 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
                /*AllowSpeculation=*/true),
       /*USeMemorySSA=*/true));
 
-  if (RunNewGVN)
+  if (OptionalPasses && RunNewGVN)
     MainFPM.addPass(NewGVNPass());
   else
     MainFPM.addPass(GVNPass());
@@ -2414,11 +2439,12 @@ PassBuilder::buildO0DefaultPipeline(OptimizationLevel Level,
   // consistency between different build modes. For example, a LTO build can be
   // mixed with an O0 prelink and an O2 postlink. Loading a sample profile in
   // the postlink will require pseudo probe instrumentation in the prelink.
-  if (PGOOpt && PGOOpt->PseudoProbeForProfiling)
+  if (OptionalPasses && PGOOpt && PGOOpt->PseudoProbeForProfiling)
     MPM.addPass(SampleProfileProbePass(TM));
 
-  if (PGOOpt && (PGOOpt->Action == PGOOptions::IRInstr ||
-                 PGOOpt->Action == PGOOptions::IRUse))
+  if (OptionalPasses && PGOOpt &&
+      (PGOOpt->Action == PGOOptions::IRInstr ||
+       PGOOpt->Action == PGOOptions::IRUse))
     addPGOInstrPassesForO0(
         MPM,
         /*RunProfileGen=*/(PGOOpt->Action == PGOOptions::IRInstr),
@@ -2431,10 +2457,10 @@ PassBuilder::buildO0DefaultPipeline(OptimizationLevel Level,
 
   invokePipelineStartEPCallbacks(MPM, Level);
 
-  if (PGOOpt && PGOOpt->DebugInfoForProfiling)
+  if (OptionalPasses && PGOOpt && PGOOpt->DebugInfoForProfiling)
     MPM.addPass(createModuleToFunctionPassAdaptor(AddDiscriminatorsPass()));
 
-  if (PGOOpt && PGOOpt->Action == PGOOptions::SampleUse) {
+  if (OptionalPasses && PGOOpt && PGOOpt->Action == PGOOptions::SampleUse) {
     // Explicitly disable sample loader inlining and use flattened profile in O0
     // pipeline.
     MPM.addPass(SampleProfileLoaderPass(PGOOpt->ProfileFile,
@@ -2456,10 +2482,10 @@ PassBuilder::buildO0DefaultPipeline(OptimizationLevel Level,
   MPM.addPass(AlwaysInlinerPass(
       /*InsertLifetimeIntrinsics=*/false));
 
-  if (PTO.MergeFunctions)
+  if (OptionalPasses && PTO.MergeFunctions)
     MPM.addPass(MergeFunctionsPass());
 
-  if (EnableMatrix)
+  if (OptionalPasses && EnableMatrix)
     MPM.addPass(
         createModuleToFunctionPassAdaptor(LowerMatrixIntrinsicsPass(true)));
 
@@ -2508,7 +2534,8 @@ PassBuilder::buildO0DefaultPipeline(OptimizationLevel Level,
       MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
   }
 
-  MPM.addPass(buildCoroWrapper(Phase));
+  if (OptionalPasses)
+    MPM.addPass(buildCoroWrapper(Phase));
 
   // AllocToken transforms heap allocation calls; this needs to run late after
   // other allocation call transformations (such as those in InstCombine).
@@ -2517,7 +2544,7 @@ PassBuilder::buildO0DefaultPipeline(OptimizationLevel Level,
 
   invokeOptimizerLastEPCallbacks(MPM, Level, Phase);
 
-  if (EnableInstrumentor)
+  if (OptionalPasses && EnableInstrumentor)
     MPM.addPass(InstrumentorPass(FS));
 
   // Attach !implicit.ref metadata from all functions to copyright strings.
