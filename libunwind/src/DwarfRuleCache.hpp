@@ -38,8 +38,9 @@ namespace libunwind {
 /// signal handlers. Every slot is a seqlock: a lookup that races with a write
 /// misses, and an insert into a slot that is being written is dropped.
 ///
-/// The table is 2-way set associative. Which keys share a set depends on where
-/// ASLR loads the code, so two frames of one stack can land in the same set.
+/// The table is 4-way set associative. Multiplying by a constant keeps the
+/// distance between two keys, so which return addresses share a set follows
+/// from the layout of the code, not from where ASLR loads it.
 template <typename A> class DwarfRuleCache {
 public:
   typedef typename A::pint_t pint_t;
@@ -182,27 +183,30 @@ public:
 
   static bool find(pint_t key, Rule &rule, Part part) {
     Slot *set = setFor(setIndex(key));
-    return findInSlot(set[0], key, rule, part) ||
-           findInSlot(set[1], key, rule, part);
+    for (size_t way = 0; way < kWays; ++way)
+      if (__atomic_load_n(&set[way].words[0], __ATOMIC_RELAXED) ==
+          (uint64_t)key)
+        return findInSlot(set[way], key, rule, part);
+    return false;
   }
 
-  static void add(pint_t key, const Rule &rule) {
+  static __attribute__((__always_inline__)) void add(pint_t key,
+                                                     const Rule &rule) {
     Slot *set = setFor(setIndex(key));
-    const uint64_t seq0 = __atomic_load_n(&set[0].seq, __ATOMIC_RELAXED);
-    const uint64_t seq1 = __atomic_load_n(&set[1].seq, __ATOMIC_RELAXED);
-    // The rule of a key never changes, so a key is written once.
-    if (holds(set[0], seq0, key) || holds(set[1], seq1, key))
-      return;
-    // An empty way, else the ways in turn: `(seq0 + seq1) / 2` counts the
-    // completed writes to the set.
-    size_t way;
-    if (seq0 == 0)
-      way = 0;
-    else if (seq1 == 0)
-      way = 1;
-    else
-      way = ((seq0 + seq1) >> 1) & 1;
-    addToSlot(set[way], key, rule);
+    size_t empty = kWays;
+    uint64_t writes = 0;
+    for (size_t way = 0; way < kWays; ++way) {
+      const uint64_t seq = __atomic_load_n(&set[way].seq, __ATOMIC_RELAXED);
+      // The rule of a key never changes, so a key is written once.
+      if (holds(set[way], seq, key))
+        return;
+      if (seq == 0 && empty == kWays)
+        empty = way;
+      writes += seq;
+    }
+    // An empty way, else the ways in turn: half the sum of the seqs counts
+    // the completed writes to the set.
+    addToSlot(set[empty < kWays ? empty : (writes >> 1) % kWays], key, rule);
   }
 
 private:
@@ -219,7 +223,8 @@ private:
   static_assert(kRuleOffset % 8 == 0 &&
                     (kRuleOffset + offsetof(Rule, cfaRegister)) % 8 == 0,
                 "a partial lookup copies whole words");
-  static constexpr unsigned kSetsLog2 = 11;
+  static constexpr unsigned kSetsLog2 = 10;
+  static constexpr size_t kWays = 4;
 
   /// `seq` is odd while the slot is being written and zero while it is empty.
   struct Slot {
@@ -234,7 +239,7 @@ private:
                     (64 - kSetsLog2));
   }
 
-  static Slot *setFor(size_t index) { return &_slots[index * 2]; }
+  static Slot *setFor(size_t index) { return &_slots[index * kWays]; }
 
   static bool holds(const Slot &slot, uint64_t seq, pint_t key) {
     return seq != 0 &&
@@ -278,12 +283,12 @@ private:
     __atomic_store_n(&slot.seq, seq + 2, __ATOMIC_RELEASE);
   }
 
-  static Slot _slots[2u << kSetsLog2];
+  static Slot _slots[kWays << kSetsLog2];
 };
 
 template <typename A>
-typename DwarfRuleCache<A>::Slot
-    DwarfRuleCache<A>::_slots[2u << DwarfRuleCache<A>::kSetsLog2];
+typename DwarfRuleCache<A>::Slot DwarfRuleCache<
+    A>::_slots[DwarfRuleCache<A>::kWays << DwarfRuleCache<A>::kSetsLog2];
 
 } // namespace libunwind
 
