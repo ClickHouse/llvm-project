@@ -24,8 +24,10 @@
 #include "llvm/LTO/LTO.h"
 #include "llvm/Support/Caching.h"
 #include "llvm/Support/CodeGen.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/TimeProfiler.h"
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -181,6 +183,8 @@ BitcodeCompiler::BitcodeCompiler(Ctx &ctx) : ctx(ctx) {
   if (!ctx.arg.thinLTOIndexOnlyArg.empty())
     indexFile = openFile(ctx.arg.thinLTOIndexOnlyArg);
 
+  reuseNativeObjects = !ctx.arg.ltoNativeObjectsIn.empty();
+
   // Initialize ltoObj.
   lto::ThinBackend backend;
   auto onIndexWrite = [&](StringRef s) { thinIndices.erase(s); };
@@ -297,7 +301,142 @@ void BitcodeCompiler::add(BitcodeFile &f) {
     // their values are still not final.
     r.LinkerRedefined = sym->scriptDefined;
   }
+
+  if (!ctx.arg.ltoNativeObjectsIn.empty() ||
+      !ctx.arg.ltoNativeObjectsOut.empty()) {
+    // The native objects of an earlier link can replace the LTO of this one
+    // only if it had the same bitcode files, in the same order, with the same
+    // symbol resolutions. The contents are not hashed, as that would read all
+    // the bitcode, most of which LTO does not touch when its results are
+    // cached: the modification time of the input file (the archive of a
+    // member) stands for them.
+    SmallVector<uint8_t, 0> bytes;
+    StringRef name = obj.getName();
+    bytes.append(name.begin(), name.end());
+    bytes.push_back(0);
+    StringRef path = f.archiveName.empty() ? f.mb.getBufferIdentifier()
+                                           : StringRef(f.archiveName);
+    sys::fs::file_status st;
+    int64_t mtime = 0;
+    if (!sys::fs::status(path, st))
+      mtime = st.getLastModificationTime().time_since_epoch().count();
+    for (uint64_t v : {uint64_t(f.mb.getBufferSize()), uint64_t(mtime)})
+      for (int b = 0; b != 8; ++b)
+        bytes.push_back(uint8_t(v >> (8 * b)));
+    for (const lto::SymbolResolution &r : resols)
+      bytes.push_back(
+          r.Prevailing | r.VisibleToRegularObj << 1 | r.ExportDynamic << 2 |
+          r.FinalDefinitionInLinkageUnit << 3 | r.LinkerRedefined << 4);
+    inputsDigest.update(bytes);
+  }
+  if (reuseNativeObjects)
+    return;
   checkError(ctx.e, ltoObj->add(std::move(f.obj), resols));
+}
+
+std::string BitcodeCompiler::inputsDigestHex() {
+  if (inputsDigestStr.empty()) {
+    // The -mllvm options and the LTO optimization levels and partitions. The
+    // other options that LTO reads must be the same as in the earlier link.
+    for (StringRef opt : ctx.arg.mllvmOpts) {
+      inputsDigest.update(opt);
+      inputsDigest.update(ArrayRef<uint8_t>{0});
+    }
+    inputsDigest.update(ArrayRef<uint8_t>{uint8_t(ctx.arg.ltoo),
+                                          uint8_t(ctx.arg.ltoCgo),
+                                          uint8_t(ctx.arg.ltoPartitions)});
+    MD5::MD5Result result;
+    inputsDigest.final(result);
+    inputsDigestStr = result.digest().str().str();
+  }
+  return inputsDigestStr;
+}
+
+static constexpr char nativeObjectsHeader[] = "lld-lto-native-objects 1";
+
+// --lto-native-objects-out: after LTO, list the native object of each task,
+// saved next to the list: a hard link to its cache entry or a copy, so that a
+// prune of the cache cannot remove it.
+void BitcodeCompiler::saveNativeObjects(unsigned maxTasks) {
+  std::string out = ctx.arg.ltoNativeObjectsOut.str();
+  std::string list;
+  raw_string_ostream os(list);
+  os << nativeObjectsHeader << '\n' << inputsDigestHex() << '\n';
+  for (unsigned i = 0; i != maxTasks; ++i) {
+    StringRef obj = files[i] ? files[i]->getBuffer() : StringRef(buf[i].second);
+    if (obj.empty())
+      continue;
+    std::string path = out + "." + std::to_string(i) + ".o";
+    // A leftover hard link of an earlier run shares its inode with a cache
+    // entry: never write into it.
+    sys::fs::remove(path);
+    if (!files[i] ||
+        sys::fs::create_hard_link(files[i]->getBufferIdentifier(), path))
+      saveBuffer(obj, path);
+    os << i << '\t'
+       << (files[i] ? StringRef(filenames[i]) : StringRef(buf[i].first)) << '\t'
+       << path << '\n';
+  }
+  os.flush();
+  saveBuffer(list, out);
+}
+
+// --lto-native-objects-in: take the native objects that an earlier link of the
+// same inputs listed, instead of running LTO again.
+unsigned BitcodeCompiler::loadNativeObjects() {
+  llvm::TimeTraceScope timeScope("Load native objects of an earlier LTO");
+  StringRef listPath = ctx.arg.ltoNativeObjectsIn;
+  ErrorOr<std::unique_ptr<MemoryBuffer>> mbOrErr =
+      MemoryBuffer::getFile(listPath);
+  if (!mbOrErr) {
+    ErrAlways(ctx) << "cannot open " << listPath << ": "
+                   << mbOrErr.getError().message();
+    return 0;
+  }
+  SmallVector<StringRef, 0> lines;
+  (*mbOrErr)->getBuffer().split(lines, '\n', -1, false);
+  if (lines.size() < 2 || lines[0] != nativeObjectsHeader) {
+    ErrAlways(ctx) << listPath << " is not a list of --lto-native-objects-out";
+    return 0;
+  }
+  if (lines[1] != inputsDigestHex()) {
+    ErrAlways(ctx) << listPath
+                   << " lists the native objects of other bitcode inputs, "
+                      "symbol resolutions or LTO options";
+    return 0;
+  }
+  struct Entry {
+    unsigned task;
+    StringRef name, path;
+  };
+  SmallVector<Entry, 0> entries;
+  unsigned maxTasks = 0;
+  for (StringRef line : ArrayRef(lines).drop_front(2)) {
+    auto [task, rest] = line.split('\t');
+    auto [name, path] = rest.split('\t');
+    Entry e{0, name, path};
+    if (task.getAsInteger(10, e.task) || path.empty()) {
+      ErrAlways(ctx) << listPath << ": malformed line: " << line;
+      return 0;
+    }
+    entries.push_back(e);
+    maxTasks = std::max(maxTasks, e.task + 1);
+  }
+  buf.resize(maxTasks);
+  files.resize(maxTasks);
+  filenames.resize(maxTasks);
+  for (const Entry &e : entries) {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> obj = MemoryBuffer::getFile(
+        e.path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+    if (!obj) {
+      ErrAlways(ctx) << "cannot open " << e.path << ": "
+                     << obj.getError().message();
+      continue;
+    }
+    files[e.task] = std::move(*obj);
+    filenames[e.task] = e.name.str();
+  }
+  return maxTasks;
 }
 
 // If LazyObjFile has not been added to link, emit empty index files.
@@ -330,62 +469,70 @@ static void thinLTOCreateEmptyIndexFiles(Ctx &ctx) {
 // Merge all the bitcode files we have seen, codegen the result
 // and return the resulting ObjectFile(s).
 SmallVector<std::unique_ptr<InputFile>, 0> BitcodeCompiler::compile() {
-  unsigned maxTasks = ltoObj->getMaxTasks();
-  buf.resize(maxTasks);
-  files.resize(maxTasks);
-  filenames.resize(maxTasks);
+  unsigned maxTasks;
+  if (reuseNativeObjects) {
+    maxTasks = loadNativeObjects();
+  } else {
+    maxTasks = ltoObj->getMaxTasks();
+    buf.resize(maxTasks);
+    files.resize(maxTasks);
+    filenames.resize(maxTasks);
 
-  // The --thinlto-cache-dir option specifies the path to a directory in which
-  // to cache native object files for ThinLTO incremental builds. If a path was
-  // specified, configure LTO to use it as the cache directory.
-  FileCache cache;
-  if (!ctx.arg.thinLTOCacheDir.empty())
-    cache = check(localCache("ThinLTO", "Thin", ctx.arg.thinLTOCacheDir,
-                             createAddBufferFn(files, filenames)));
+    // The --thinlto-cache-dir option specifies the path to a directory in
+    // which to cache native object files for ThinLTO incremental builds. If a
+    // path was specified, configure LTO to use it as the cache directory.
+    FileCache cache;
+    if (!ctx.arg.thinLTOCacheDir.empty())
+      cache = check(localCache("ThinLTO", "Thin", ctx.arg.thinLTOCacheDir,
+                               createAddBufferFn(files, filenames)));
 
-  if (!ctx.bitcodeFiles.empty())
-    checkError(ctx.e, ltoObj->run(
-                          [&](size_t task, const Twine &moduleName) {
-                            buf[task].first = moduleName.str();
-                            return std::make_unique<CachedFileStream>(
-                                std::make_unique<raw_svector_ostream>(
-                                    buf[task].second));
-                          },
-                          cache));
+    if (!ctx.bitcodeFiles.empty())
+      checkError(ctx.e, ltoObj->run(
+                            [&](size_t task, const Twine &moduleName) {
+                              buf[task].first = moduleName.str();
+                              return std::make_unique<CachedFileStream>(
+                                  std::make_unique<raw_svector_ostream>(
+                                      buf[task].second));
+                            },
+                            cache));
 
-  // Emit empty index files for non-indexed files but not in single-module mode.
-  if (ctx.arg.thinLTOModulesToCompile.empty()) {
-    for (StringRef s : thinIndices) {
-      std::string path = getThinLTOOutputFile(ctx, s);
-      openFile(path + ".thinlto.bc");
-      if (ctx.arg.thinLTOEmitImportsFiles)
-        openFile(path + ".imports");
+    // Emit empty index files for non-indexed files but not in single-module
+    // mode.
+    if (ctx.arg.thinLTOModulesToCompile.empty()) {
+      for (StringRef s : thinIndices) {
+        std::string path = getThinLTOOutputFile(ctx, s);
+        openFile(path + ".thinlto.bc");
+        if (ctx.arg.thinLTOEmitImportsFiles)
+          openFile(path + ".imports");
+      }
     }
-  }
 
-  if (ctx.arg.thinLTOEmitIndexFiles)
-    thinLTOCreateEmptyIndexFiles(ctx);
+    if (ctx.arg.thinLTOEmitIndexFiles)
+      thinLTOCreateEmptyIndexFiles(ctx);
 
-  if (ctx.arg.thinLTOIndexOnly) {
-    if (!ctx.arg.ltoObjPath.empty())
+    if (ctx.arg.thinLTOIndexOnly) {
+      if (!ctx.arg.ltoObjPath.empty())
+        saveBuffer(buf[0].second, ctx.arg.ltoObjPath);
+
+      // ThinLTO with index only option is required to generate only the index
+      // files. After that, we exit from linker and ThinLTO backend runs in a
+      // distributed environment.
+      if (indexFile)
+        indexFile->close();
+      return {};
+    }
+
+    if (!ctx.arg.thinLTOCacheDir.empty())
+      check(pruneCache(ctx.arg.thinLTOCacheDir, ctx.arg.thinLTOCachePolicy,
+                       files));
+
+    if (!ctx.arg.ltoObjPath.empty()) {
       saveBuffer(buf[0].second, ctx.arg.ltoObjPath);
-
-    // ThinLTO with index only option is required to generate only the index
-    // files. After that, we exit from linker and ThinLTO backend runs in a
-    // distributed environment.
-    if (indexFile)
-      indexFile->close();
-    return {};
-  }
-
-  if (!ctx.arg.thinLTOCacheDir.empty())
-    check(
-        pruneCache(ctx.arg.thinLTOCacheDir, ctx.arg.thinLTOCachePolicy, files));
-
-  if (!ctx.arg.ltoObjPath.empty()) {
-    saveBuffer(buf[0].second, ctx.arg.ltoObjPath);
-    for (unsigned i = 1; i != maxTasks; ++i)
-      saveBuffer(buf[i].second, ctx.arg.ltoObjPath + Twine(i));
+      for (unsigned i = 1; i != maxTasks; ++i)
+        saveBuffer(buf[i].second, ctx.arg.ltoObjPath + Twine(i));
+    }
+    if (!ctx.arg.ltoNativeObjectsOut.empty())
+      saveNativeObjects(maxTasks);
   }
 
   bool savePrelink = ctx.arg.saveTempsArgs.contains("prelink");
