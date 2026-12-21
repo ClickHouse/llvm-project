@@ -19,6 +19,12 @@
 #include "sanitizer_stack_store.h"
 #include "sanitizer_stackdepotbase.h"
 
+// The stack depot has 2^SANITIZER_STACK_DEPOT_TAB_SIZE_LOG buckets. A runtime that keeps
+// tens of millions of distinct stacks for hours can define a larger value.
+#ifndef SANITIZER_STACK_DEPOT_TAB_SIZE_LOG
+#  define SANITIZER_STACK_DEPOT_TAB_SIZE_LOG (SANITIZER_ANDROID ? 16 : 20)
+#endif
+
 namespace __sanitizer {
 
 struct StackDepotNode {
@@ -27,7 +33,7 @@ struct StackDepotNode {
   u32 link;
   StackStore::Id store_id;
 
-  static const u32 kTabSizeLog = SANITIZER_ANDROID ? 16 : 20;
+  static const u32 kTabSizeLog = SANITIZER_STACK_DEPOT_TAB_SIZE_LOG;
 
   typedef StackTrace args_type;
   bool eq(hash_type hash, const args_type &args) const {
