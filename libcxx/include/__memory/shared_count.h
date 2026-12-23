@@ -50,7 +50,6 @@ protected:
   long __shared_owners_;
   virtual ~__shared_count();
 
-private:
   virtual void __on_zero_shared() _NOEXCEPT = 0;
 
 public:
@@ -95,11 +94,13 @@ public:
   void __add_weak() noexcept;
   void __release_shared() noexcept;
 #else
-  _LIBCPP_HIDE_FROM_ABI void __add_shared() _NOEXCEPT { __shared_count::__add_shared(); }
+  _LIBCPP_HIDE_FROM_ABI void __add_shared() _NOEXCEPT { __libcpp_atomic_refcount_increment(__shared_owners_); }
   _LIBCPP_HIDE_FROM_ABI void __add_weak() _NOEXCEPT { __libcpp_atomic_refcount_increment(__shared_weak_owners_); }
   _LIBCPP_HIDE_FROM_ABI void __release_shared() _NOEXCEPT {
-    if (__shared_count::__release_shared())
+    if (__libcpp_atomic_refcount_decrement(__shared_owners_) == -1) {
+      __on_zero_shared();
       __release_weak();
+    }
   }
 #endif
   void __release_weak() _NOEXCEPT;
