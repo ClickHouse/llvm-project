@@ -746,7 +746,8 @@ static bool IsFiredSuppression(Context *ctx, ReportType type, uptr addr) {
 }
 
 static bool SpuriousRace(Shadow old) {
-  Shadow last(LoadShadow(&ctx->last_spurious_race));
+  Shadow last(
+      LoadShadow(&ctx->last_spurious_race[static_cast<uptr>(old.sid())]));
   return last.sid() == old.sid() && last.epoch() == old.epoch();
 }
 
@@ -816,7 +817,8 @@ void ReportRace(ThreadState *thr, RawShadow *shadow_mem, Shadow cur, Shadow old,
       return;
     if (!RestoreStack(EventType::kAccessExt, s[1].sid(), s[1].epoch(), addr1,
                       size1, typ1, &tids[1], &traces[1], mset[1], &tags[1])) {
-      StoreShadow(&ctx->last_spurious_race, old.raw());
+      StoreShadow(&ctx->last_spurious_race[static_cast<uptr>(old.sid())],
+                  old.raw());
       return;
     }
   }
