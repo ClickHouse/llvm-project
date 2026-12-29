@@ -342,12 +342,10 @@ struct Context {
   // values. So, last_spurious_race is used to remember the last sid+epoch
   // for which RestoreStack returned false. Then it is used to filter out
   // races with the same sid+epoch very early and quickly.
-  // It is of course possible that multiple threads left multiple bogus shadow
-  // values and all of them are read by lots of threads at the same time.
-  // In such case last_spurious_race will only be able to deduplicate a few
-  // races from one thread, then few from another and so on. An alternative
-  // would be to hold an array of such sid+epoch, but we consider such scenario
-  // as even less likely.
+  // Several threads can leave bogus shadow values at once, and a reader can
+  // meet them alternately (e.g. when it merges two tables filled by two
+  // threads). So the last spurious race is remembered for each sid: with a
+  // single entry, every such access would replay the trace.
   // Note: this can lead to some rare false negatives as well:
   // 1. When a legit access with the same sid+epoch participates in a race
   // as the "previous" memory access, it will be wrongly filtered out.
@@ -358,7 +356,7 @@ struct Context {
   // next thread trace part (which is still preserved in the thread trace),
   // we will also wrongly filter it out while RestoreStack would actually
   // succeed for that second memory access.
-  RawShadow last_spurious_race;
+  RawShadow last_spurious_race[kThreadSlotCount];
 
   Mutex racy_mtx;
   Vector<RacyStacks> racy_stacks;

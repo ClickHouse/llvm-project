@@ -232,7 +232,7 @@ static void DoResetImpl(uptr epoch) {
   }
   DPrintf("Resetting meta shadow...\n");
   ctx->metamap.ResetClocks();
-  StoreShadow(&ctx->last_spurious_race, Shadow::kEmpty);
+  for (auto& race : ctx->last_spurious_race) StoreShadow(&race, Shadow::kEmpty);
   ctx->resetting = false;
 }
 
