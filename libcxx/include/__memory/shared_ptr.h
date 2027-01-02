@@ -520,13 +520,13 @@ public:
     shared_ptr(__p, __d, __a).swap(*this);
   }
 
-  [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI element_type* get() const _NOEXCEPT { return __ptr_; }
+  [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI element_type* get() const _NOEXCEPT _LIBCPP_LIFETIMEBOUND { return __ptr_; }
 
-  [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI __add_lvalue_reference_t<element_type> operator*() const _NOEXCEPT {
+  [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI __add_lvalue_reference_t<element_type> operator*() const _NOEXCEPT _LIBCPP_LIFETIMEBOUND {
     return *__ptr_;
   }
 
-  _LIBCPP_HIDE_FROM_ABI element_type* operator->() const _NOEXCEPT {
+  _LIBCPP_HIDE_FROM_ABI element_type* operator->() const _NOEXCEPT _LIBCPP_LIFETIMEBOUND {
     static_assert(!is_array<_Tp>::value, "std::shared_ptr<T>::operator-> is only valid when T is not an array type.");
     return __ptr_;
   }
@@ -556,7 +556,7 @@ public:
   _LIBCPP_HIDE_FROM_ABI bool __owner_equivalent(const shared_ptr& __p) const { return __cntrl_ == __p.__cntrl_; }
 
 #if _LIBCPP_STD_VER >= 17
-  [[nodiscard]] _LIBCPP_HIDE_FROM_ABI __add_lvalue_reference_t<element_type> operator[](ptrdiff_t __i) const {
+  [[nodiscard]] _LIBCPP_HIDE_FROM_ABI __add_lvalue_reference_t<element_type> operator[](ptrdiff_t __i) const _LIBCPP_LIFETIMEBOUND {
     static_assert(is_array<_Tp>::value, "std::shared_ptr<T>::operator[] is only valid when T is an array type.");
     return __ptr_[__i];
   }
