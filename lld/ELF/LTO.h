@@ -23,6 +23,7 @@
 #include "lld/Common/LLVM.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/Support/MD5.h"
 #include "llvm/Support/raw_ostream.h"
 #include <memory>
 #include <vector>
@@ -47,7 +48,16 @@ public:
   void waitForLTOCleanup();
 
 private:
+  std::string inputsDigestHex();
+  unsigned loadNativeObjects();
+  void saveNativeObjects(unsigned maxTasks);
+
   Ctx &ctx;
+  // For --lto-native-objects-in/out: a digest of the bitcode inputs and of
+  // their symbol resolutions, which must be the same in both links.
+  llvm::MD5 inputsDigest;
+  std::string inputsDigestStr;
+  bool reuseNativeObjects = false;
   std::unique_ptr<llvm::lto::LTO> ltoObj;
   // An array of (module name, native relocatable file content) pairs.
   SmallVector<std::pair<std::string, SmallString<0>>, 0> buf;

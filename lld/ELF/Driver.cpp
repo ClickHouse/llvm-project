@@ -1493,6 +1493,10 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   else
     ErrAlways(ctx) << "invalid codegen optimization level for LTO: " << ltoCgo;
   ctx.arg.ltoObjPath = args.getLastArgValue(OPT_lto_obj_path_eq);
+  ctx.arg.ltoNativeObjectsIn =
+      args.getLastArgValue(OPT_lto_native_objects_in_eq);
+  ctx.arg.ltoNativeObjectsOut =
+      args.getLastArgValue(OPT_lto_native_objects_out_eq);
   ctx.arg.ltoPartitions = args::getInteger(args, OPT_lto_partitions, 1);
   ctx.arg.ltoSampleProfile = args.getLastArgValue(OPT_lto_sample_profile);
   ctx.arg.ltoBBAddrMap =

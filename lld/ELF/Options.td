@@ -670,6 +670,10 @@ defm lto_pgo_warn_mismatch: BB<"lto-pgo-warn-mismatch",
 defm lto_known_safe_vtables : EEq<"lto-known-safe-vtables",
   "When --lto-validate-all-vtables-have-type-infos is enabled, skip validation on these vtables (_ZTV symbols)">;
 def lto_obj_path_eq: JJ<"lto-obj-path=">;
+def lto_native_objects_in_eq: JJ<"lto-native-objects-in=">,
+  HelpText<"Link the native objects listed by --lto-native-objects-out= in an earlier link with the same inputs and options instead of running LTO">;
+def lto_native_objects_out_eq: JJ<"lto-native-objects-out=">,
+  HelpText<"Write the list of the native objects of this LTO, in task order, to this file, and the objects next to it (hard links to ThinLTO cache entries where possible)">;
 def lto_sample_profile: JJ<"lto-sample-profile=">,
   HelpText<"Sample profile file path">;
 defm lto_validate_all_vtables_have_type_infos: BB<"lto-validate-all-vtables-have-type-infos",
